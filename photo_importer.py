@@ -3,7 +3,12 @@ import shutil
 import subprocess
 import datetime
 from pathlib import Path
-import platform
+try:
+    from PIL import Image, ExifTags
+except Exception:
+    Image = None
+    ExifTags = None
+import sys
 
 # ==========================================
 # CONFIGURATION
@@ -21,26 +26,98 @@ DNG_CONVERTER_PATH = r"C:\Program Files\Adobe\Adobe DNG Converter\Adobe DNG Conv
 # Destination Root (Your User Pictures folder)
 DESTINATION_ROOT = Path.home() / "Pictures/ImportedPhotos"
 
+DEBUG = False
 # ==========================================
 # HELPER FUNCTIONS
 # ==========================================
 
-def get_creation_date(file_path):
+def get_modification_date(file_path):
     """
-    Gets the file creation date from the operating system.
+    Gets the file modification date from the operating system.
     Returns a string in format: YYYY-MM-DD
     """
-    # On Windows, getctime is creation time. 
-    # On Unix/Mac, it is often the time of the last metadata change.
-    # We try getctime first, but you can swap to getmtime (modification) if preferred.
-    if platform.system() == 'Windows':
-        timestamp = os.path.getctime(file_path)
-    else:
-        # Fallback for Mac/Linux where 'creation' time is harder to get reliably via standard os lib
-        # We use modification time as a proxy
-        timestamp = os.path.getmtime(file_path)
+    timestamp = os.path.getmtime(file_path)
         
     return datetime.datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d')
+
+
+def get_photo_date(file_path):
+    """
+    Attempts to get the photo date from EXIF DateTimeOriginal or DateTime.
+    Falls back to filesystem creation/modification date using `get_creation_date`.
+    Returns YYYY-MM-DD string.
+    """
+    # Try EXIF via Pillow if available and file type supports it
+    try:
+        if Image is None:
+            raise RuntimeError("Pillow not available")
+
+        with Image.open(file_path) as img:
+            exif = img._getexif()
+            if exif:
+                for tag_id, value in exif.items():
+                    tag = ExifTags.TAGS.get(tag_id, tag_id)
+                    if tag in ('DateTimeOriginal', 'DateTime', 'DateTaken', 'Date Time Original', 'Date Time', 'Date Taken'):
+                        if DEBUG: print(f"   -> Found EXIF date for {file_path.name}: {value}")
+                        # EXIF date format is usually 'YYYY:MM:DD HH:MM:SS'
+                        date_part = value.split(' ')[0]
+                        date_part = date_part.replace(':', '-')
+                        # Basic validation
+                        try:
+                            datetime.datetime.strptime(date_part, '%Y-%m-%d')
+                            if DEBUG: print(f"   -> Using EXIF date: {date_part}")
+                            return date_part
+                        except Exception:
+                            # If parsing fails, continue to fallback
+                            pass
+    except Exception:
+        # Any failure falls through to filesystem fallback
+        pass
+
+    return get_modification_date(file_path)
+
+
+class Tee:
+    """Simple tee for duplicating stdout/stderr to a file and the original stream."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            try:
+                s.write(data)
+            except Exception:
+                pass
+
+    def flush(self):
+        for s in self.streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+
+
+def setup_logging():
+    """Redirects stdout and stderr to a timestamped log file in ./logs while keeping console output."""
+    try:
+        logs_dir = DESTINATION_ROOT / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+        log_path = logs_dir / f"log-{timestamp}.txt"
+
+        log_file = open(log_path, 'a', encoding='utf-8')
+
+        # Replace system stdout/stderr with tee objects that write to both
+        sys.stdout = Tee(sys.stdout, log_file)
+        sys.stderr = Tee(sys.stderr, log_file)
+
+        print(f"--- Log started: {log_path} ---")
+    except Exception as e:
+        # If logging setup fails, print to console and continue
+        try:
+            print(f"Failed to initialize logging to file: {e}")
+        except Exception:
+            pass
 
 def convert_raw_to_dng(source_file, dest_folder):
     """
@@ -88,7 +165,7 @@ def find_removable_drives():
 # ==========================================
 
 def process_photos():
-    print("--- Starting Photo Import (Using File Creation Date) ---")
+    print("--- Starting Photo Import ---")
     
     # 1. Scan for drives
     source_folders = find_removable_drives()
@@ -111,8 +188,8 @@ def process_photos():
                 if ext not in RAW_EXTENSIONS and ext not in JPG_EXTENSIONS:
                     continue # Skip non-photo files
 
-                # 2. Get Date (From File System Creation Date)
-                date_str = get_creation_date(file_path)
+                # 2. Get Date (From EXIF if available, else filesystem)
+                date_str = get_photo_date(file_path)
                 
                 # 3. Process JPG
                 if ext in JPG_EXTENSIONS:
@@ -126,7 +203,7 @@ def process_photos():
                         shutil.copy2(file_path, dest_file)
                         print(f"[JPG] Imported: {file} -> {dest_dir.name}")
                     else:
-                        print(f"[Skip] Exists: {file}")
+                        print(f"[Skip] JPG Exists: {file}, skip copy.")
 
                 # 4. Process RAW
                 elif ext in RAW_EXTENSIONS:
@@ -147,16 +224,18 @@ def process_photos():
                         shutil.copy2(file_path, dest_file_raw)
                         print(f"[RAW] Copied Original: {file} -> {dest_dir_raw.name}")
                         
-                        # Convert to DNG
-                        dng_filename = file_path.stem + ".dng"
-                        if not (dest_dir_dng / dng_filename).exists():
-                            convert_raw_to_dng(dest_file_raw, dest_dir_dng)
-                        else:
-                            print(f"[Skip] DNG already exists, skipping conversion.")
                     else:
-                        print(f"[Skip] RAW Exists: {file}")
+                        print(f"[Skip] RAW Exists: {file}, skip copy.")
+
+                    # Convert to DNG
+                    dng_filename = file_path.stem + ".dng"
+                    if not (dest_dir_dng / dng_filename).exists():
+                        convert_raw_to_dng(dest_file_raw, dest_dir_dng)
+                    else:
+                        print(f"[Skip] DNG Exists: {dng_filename}, skip conversion.")
 
     print("--- Import Complete ---")
 
 if __name__ == "__main__":
+    setup_logging()
     process_photos()
